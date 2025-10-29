@@ -2,6 +2,7 @@ import os
 import json
 import uuid
 import re
+import tempfile
 from pathlib import Path
 import requests
 from fastapi import FastAPI, Request, HTTPException
@@ -97,6 +98,45 @@ def list_all_phones() -> list[str]:
     return sorted(list(phones))
 
 
+# ---------- Голосовые: загрузка и транскрибация ----------
+def _wa_media_url(media_id: str) -> str:
+    """Получить URL медиа по media_id WhatsApp."""
+    url = f"https://graph.facebook.com/v19.0/{media_id}"
+    headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+    r = requests.get(url, headers=headers, params={"fields": "url"}, timeout=30)
+    r.raise_for_status()
+    return r.json().get("url", "")
+
+
+def _wa_media_bytes(url: str) -> bytes:
+    headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+    r = requests.get(url, headers=headers, timeout=120)
+    r.raise_for_status()
+    return r.content
+
+
+def _whisper_transcribe(audio_bytes: bytes, suffix: str = ".ogg") -> str:
+    """Отправить байты на Whisper и получить текст."""
+    if not ENABLE_AUDIO:
+        return ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
+            f.write(audio_bytes)
+            tmp_path = f.name
+        with open(tmp_path, "rb") as fh:
+            # Совместимо с javarush-прокси: model=whisper-1
+            tr = client.audio.transcriptions.create(model="whisper-1", file=fh)
+        text = (tr.text or "").strip()
+        return text
+    except Exception as e:
+        return f"[ошибка транскрибации: {e}]"
+    finally:
+        try:
+            os.remove(tmp_path)
+        except Exception:
+            pass
+
+
 # -------------------- Webhook --------------------
 @app.get("/")
 async def root():
@@ -114,22 +154,52 @@ async def verify_webhook(hub_verify_token: str = "", hub_challenge: str = ""):
 async def incoming(request: Request):
     body = await request.json()
     try:
-        entry = body["entry"][0]["changes"][0]["value"]["messages"][0]
-        sender = entry["from"]
+        message = body["entry"][0]["changes"][0]["value"]["messages"][0]
+        sender = message["from"]
     except Exception:
         return {"status": "ignored"}
 
-    text = entry.get("text", {}).get("body", "").strip()
+    text = ""
+    # 1) Если пришёл текст
+    if "text" in message and message["text"].get("body"):
+        text = message["text"]["body"].strip()
+
+    # 2) Если пришёл голос (аудио)
+    elif ENABLE_AUDIO and ("audio" in message or message.get("type") == "audio"):
+        try:
+            media_id = message.get("audio", {}).get("id")
+            if media_id:
+                media_url = _wa_media_url(media_id)
+                audio_bytes = _wa_media_bytes(media_url)
+                text = _whisper_transcribe(audio_bytes, suffix=".ogg") or ""
+                if text:
+                    log_action(sender, f"VOICE→TEXT: {text}")
+                else:
+                    text = "[голосовое без текста]"
+            else:
+                text = "[не удалось получить media_id для аудио]"
+        except Exception as e:
+            text = f"[ошибка загрузки голосового: {e}]"
+
+    # 3) Прочие типы — просто пометим
+    else:
+        text = "[неподдерживаемый тип сообщения]"
     log_action(sender, f"IN: {text}")
 
-    cmd = text.strip().lower()
+    cmd = (text or "").strip().lower()
 
     # --- Команды администратора (только /status и /reload_prompt) ---
     if str(sender).lstrip("+") == str(ADMIN_PHONE).lstrip("+") and cmd.startswith("/"):
         if cmd == "/status":
             send_whatsapp_message(sender, f"AUTO_REPLY: {'ON' if is_user_active(sender) else 'OFF'}")
         elif cmd == "/reload_prompt":
-            send_whatsapp_message(sender, "Промпт обновлён ✅")
+            # промпт перечитывается на лету (если реализовано в твоём prompt.py)
+            try:
+                from src.prompt import reload_prompt
+                reload_prompt()
+                send_whatsapp_message(sender, "Промпт перезагружен ✅")
+            except Exception:
+                send_whatsapp_message(sender, "Перезагрузка промпта не активирована в prompt.py")
         else:
             send_whatsapp_message(sender, "Команда не требуется — используйте переключатель в панели.")
         return {"status": "admin_command"}
@@ -138,8 +208,7 @@ async def incoming(request: Request):
     if cmd == "/stop":
         set_user_state(sender, False)
         send_whatsapp_message(sender, "🛑 Автоответ отключён. Дмитрий свяжется с вами лично.")
-
-        # 🔄 Синхронизация состояния AUTO → off
+        # Синхронизация состояния AUTO → off
         try:
             state_path = Path("data/chat_state.json")
             state_data = {}
@@ -150,7 +219,6 @@ async def incoming(request: Request):
             print(f"[SYNC] AUTO off для {sender}")
         except Exception as e:
             print(f"[WARN] Не удалось обновить состояние AUTO для {sender}: {e}")
-
         return {"status": "user_stop"}
 
     # --- Остальные команды пользователям запрещены ---
