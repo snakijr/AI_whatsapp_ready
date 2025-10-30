@@ -48,11 +48,15 @@ def send_whatsapp_message(recipient: str, text: str):
 
 
 def generate_gpt_answer(prompt_text: str) -> str:
+    """Отправляет запрос к GPT, используя system prompt из data/prompt.txt."""
     try:
+        from src.prompt import _load_prompt  # читаем твой system prompt напрямую
+        system_prompt = _load_prompt()
+
         resp = client.chat.completions.create(
             model=GPT_MODEL,
             messages=[
-                {"role": "system", "content": "Ты ИИ-помощник Дмитрия. Отвечай дружелюбно, кратко и по делу."},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt_text},
             ],
         )
@@ -124,7 +128,6 @@ def _whisper_transcribe(audio_bytes: bytes, suffix: str = ".ogg") -> str:
             f.write(audio_bytes)
             tmp_path = f.name
         with open(tmp_path, "rb") as fh:
-            # Совместимо с javarush-прокси: model=whisper-1
             tr = client.audio.transcriptions.create(model="whisper-1", file=fh)
         text = (tr.text or "").strip()
         return text
@@ -181,34 +184,29 @@ async def incoming(request: Request):
         except Exception as e:
             text = f"[ошибка загрузки голосового: {e}]"
 
-    # 3) Прочие типы — просто пометим
     else:
         text = "[неподдерживаемый тип сообщения]"
     log_action(sender, f"IN: {text}")
 
     cmd = (text or "").strip().lower()
 
-    # --- Команды администратора (только /status и /reload_prompt) ---
     if str(sender).lstrip("+") == str(ADMIN_PHONE).lstrip("+") and cmd.startswith("/"):
         if cmd == "/status":
             send_whatsapp_message(sender, f"AUTO_REPLY: {'ON' if is_user_active(sender) else 'OFF'}")
         elif cmd == "/reload_prompt":
-            # промпт перечитывается на лету (если реализовано в твоём prompt.py)
             try:
-                from src.prompt import reload_prompt
-                reload_prompt()
+                from src.prompt import _load_prompt
+                _load_prompt()
                 send_whatsapp_message(sender, "Промпт перезагружен ✅")
             except Exception:
-                send_whatsapp_message(sender, "Перезагрузка промпта не активирована в prompt.py")
+                send_whatsapp_message(sender, "Не удалось перезагрузить промпт.")
         else:
-            send_whatsapp_message(sender, "Команда не требуется — используйте переключатель в панели.")
+            send_whatsapp_message(sender, "Команда не требуется — используйте панель.")
         return {"status": "admin_command"}
 
-    # --- Обычные пользователи: разрешаем только /stop ---
     if cmd == "/stop":
         set_user_state(sender, False)
         send_whatsapp_message(sender, "🛑 Автоответ отключён. Дмитрий свяжется с вами лично.")
-        # Синхронизация состояния AUTO → off
         try:
             state_path = Path("data/chat_state.json")
             state_data = {}
@@ -221,20 +219,17 @@ async def incoming(request: Request):
             print(f"[WARN] Не удалось обновить состояние AUTO для {sender}: {e}")
         return {"status": "user_stop"}
 
-    # --- Остальные команды пользователям запрещены ---
     if cmd.startswith("/"):
         send_whatsapp_message(sender, "❌ Эта команда недоступна.")
         return {"status": "forbidden"}
 
-    # --- Если автоответ выключен — сохраняем, но не отвечаем ---
     if not is_user_active(sender):
         memory.add_message(sender, {"role": "user", "content": text})
         log_action(sender, f"IN (OFF): {text}")
         return {"status": "saved_but_inactive"}
 
-    # --- GPT ответ ---
     if not memory.has_history(sender):
-        greeting = "👋 Привет! Я ИИ-помощник Дмитрия. Напиши /stop, если хочешь отключить автоответ."
+        greeting = "Здравствуйте, чем могу помочь?"
         send_whatsapp_message(sender, greeting)
         set_user_state(sender, True)
         memory.add_message(sender, {"role": "assistant", "content": greeting})
